@@ -11,6 +11,9 @@
 #include <drivers/ti/sn65dsi86bridge/sn65dsi86bridge.h>
 #include <drivers/parade/ps8640/ps8640.h>
 #include <edid.h>
+#include <ec/google/chromeec/ec.h>
+#include <string.h>
+#include <symbols.h>
 #include <framebuffer_info.h>
 #include <soc/display/mipi_dsi.h>
 #include <soc/display/mdssreg.h>
@@ -19,6 +22,7 @@
 #include <soc/qupv3_i2c_common.h>
 #include <soc/qcom_qup_se.h>
 #include <soc/usb/usb_common.h>
+#include <soc/mmu_common.h>
 #include <soc/usb/qusb_phy.h>
 #include "board.h"
 #include <soc/addressmap.h>
@@ -235,6 +239,32 @@ static enum cb_err display_init(struct panel_serializable_data *panel)
 	return CB_SUCCESS;
 }
 
+/* Full ROM has no Depthcharge to start the timing engine or light the panel. */
+static void homestar_scanout(void)
+{
+	struct ec_params_pwm_set_duty pwm = {
+		.duty = EC_PWM_MAX_DUTY * 80 / 100,
+		.pwm_type = EC_PWM_TYPE_DISPLAY_LIGHT,
+		.index = 0,
+	};
+	struct chromeec_command command = {
+		.cmd_code = EC_CMD_PWM_SET_DUTY,
+		.cmd_data_in = &pwm,
+		.cmd_size_in = sizeof(pwm),
+	};
+
+	write32(&mdp_sspp->sspp_src0, (uintptr_t)_framebuffer);
+	mdp_dsi_video_on();
+	write32(&mdp_intf->timing_eng_enable, 1);
+	mdelay(40);
+	if (google_chromeec_command(&command))
+		printk(BIOS_WARNING, "Display PWM unavailable\n");
+	gpio_output(GPIO_BACKLIGHT_ENABLE, 1);
+	/* Fixed-mode contract. The final page is outside the displayed pixels. */
+	write32(_framebuffer + 0x7ff000, 0x31534648);
+	printk(BIOS_INFO, "Homestar scanout active, 1920x1080 stride 7680\n");
+}
+
 static void display_startup(void)
 {
 	struct panel_serializable_data edp_panel = {0};
@@ -244,7 +274,9 @@ static void display_startup(void)
 	/* Always initialize this so QUP firmware is loaded for the kernel. */
 	i2c_init(BRIDGE_BUS, I2C_SPEED_FAST);
 
-	if (!display_init_required()) {
+	if (CONFIG(BOARD_GOOGLE_HOMESTAR))
+		memset(_framebuffer, 0, REGION_SIZE(framebuffer));
+	else if (!display_init_required()) {
 		printk(BIOS_INFO, "Skipping display init.\n");
 		return;
 	}
@@ -271,8 +303,19 @@ static void display_startup(void)
 
 	printk(BIOS_INFO, "display init!\n");
 	edid_set_framebuffer_bits_per_pixel(&panel->edid, 32, 0);
+	if (CONFIG(BOARD_GOOGLE_HOMESTAR) &&
+	    (panel->edid.mode.ha != 1920 || panel->edid.mode.va != 1080 ||
+	     panel->edid.bytes_per_line != 7680)) {
+		printk(BIOS_ERR, "Unsupported Homestar panel mode\n");
+		return;
+	}
 	if (display_init(panel) == CB_SUCCESS) {
-		struct fb_info *fb = fb_new_framebuffer_info_from_edid(&panel->edid, 0);
+		uintptr_t addr = 0;
+		if (CONFIG(BOARD_GOOGLE_HOMESTAR)) {
+			homestar_scanout();
+			addr = (uintptr_t)_framebuffer;
+		}
+		struct fb_info *fb = fb_new_framebuffer_info_from_edid(&panel->edid, addr);
 		fb_set_orientation(fb, orientation);
 	}
 }
@@ -296,6 +339,8 @@ static void mainboard_init(struct device *dev)
 	qi2s_configure_gpios();
 	load_qup_fw();
 	display_startup();
+	if (CONFIG(BOARD_GOOGLE_HOMESTAR))
+		write32(_framebuffer + 0x7ff004, region_sz(ddr_region) >> 20);
 	configure_sdhci();
 }
 
