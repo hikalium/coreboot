@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+/dts-v1/;
+// Only for the Depthcharge FIT loader. PrePi gets its own compact DT.
+/ {
+    compatible = "google,homestar", "qcom,sc7180";
+    #address-cells = <2>;
+    #size-cells = <2>;
+    chosen {};
+    reserved-memory {
+        #address-cells = <2>;
+        #size-cells = <2>;
+        ranges;
+        // Keep relocation out of SC7180 carveouts and early coreboot stages.
+        memory@80000000 {
+            reg = <0 0x80000000 0 0x24000000>;
+            no-map;
+        };
+    };
+};
