@@ -1,0 +1,91 @@
+name: Homestar Full ROM
+on:
+  push:
+    branches: [hikalium/main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: homestar-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.repository == 'hikalium/coreboot' && github.ref == 'refs/heads/hikalium/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    outputs:
+      tag: ${{ steps.bundle.outputs.tag }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          path: coreboot
+          persist-credentials: false
+      - name: Install build and test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential git curl python3 python3-setuptools python3-pyelftools \
+            bison flex m4 gettext texinfo xz-utils bzip2 zlib1g-dev libssl-dev libelf-dev libncurses-dev \
+            libuuid1 uuid-dev libyaml-dev liblz4-dev acpica-tools nasm device-tree-compiler \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu qemu-system-arm imagemagick \
+            vboot-kernel-utils vboot-utils dosfstools fdisk mtools zip file
+          rustup toolchain install 1.91.1 --profile minimal --target aarch64-unknown-uefi
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: coreboot/util/crossgcc/xgcc
+          key: homestar-ubuntu24-arm64-${{ hashFiles('coreboot/util/homestar/toolchain.*') }}
+      - name: Build, inspect the ROM and test Shell, display and USB in QEMU
+        shell: bash
+        run: |
+          export JOBS=4
+          bash coreboot/util/homestar/build.sh all > build.log 2>&1 || { tail -120 build.log; exit 1; }
+          tail -50 build.log
+      - name: Package and exercise the installer without a device
+        id: bundle
+        shell: bash
+        run: |
+          tag="homestar-${GITHUB_SHA:0:12}-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          python3 coreboot/util/homestar/package.py "$tag"
+          (cd dist && sha256sum -c SHA256SUMS && bash install-homestar.sh --self-test)
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: homestar-release
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: homestar-release
+      - name: Publish verified files for this source revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.tag }}
+        shell: bash
+        run: |
+          sha256sum -c SHA256SUMS
+          [[ "$TAG" =~ ^homestar-[0-9a-f]{12}-[0-9]+-[0-9]+$ ]]
+          cat >notes.md <<'NOTES'
+          Experimental Full ROM for Lenovo Duet 5 Chromebook (Homestar, 8 MiB GD25LQ64(B)) only.
+          Tested in QEMU and with a simulated AP, not tested on physical hardware for this release.
+          Do not flash the template directly. Keep C1 on stable PD power and SuzyQ on C0.
+          The installer verifies the bundle and backs up the AP before asking for confirmation.
+          Read the [firmware terms](https://github.com/coreboot/qc_blobs/blob/6379308814bd00a8b6e36a4715bdb86ba019a3a7/LICENSE) before use.
+          NOTES
+          echo "[Installation and recovery](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/util/homestar/README.md)" >>notes.md
+          echo '~~~' >>notes.md
+          unzip -p homestar-full.zip REVISIONS >>notes.md
+          cat SHA256SUMS >>notes.md
+          echo '~~~' >>notes.md
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
+            --title "Homestar Full ROM ${GITHUB_SHA:0:12}" --notes-file notes.md \
+            install-homestar.sh homestar-full.zip SHA256SUMS
