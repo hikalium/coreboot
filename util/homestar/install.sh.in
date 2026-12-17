@@ -1,0 +1,77 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
+# Generated for one specific Homestar release. Run from a saved file.
+set -euo pipefail
+umask 077
+tag='@TAG@'
+sha='@SHA256@'
+url="https://github.com/hikalium/coreboot/releases/download/$tag/homestar-full.zip"
+here=$(dirname "$(realpath "$0")")
+mode=install
+ssh=()
+backup=
+usage() {
+    echo "Usage: bash $0 [--self-test | --prepare-only | --restore BACKUP] [--ssh 'ssh -T root@host']"
+}
+while (( $# )); do
+    case "$1" in
+        --ssh) ssh=(--ssh "${2:?missing ssh command}"); shift 2 ;;
+        --self-test|--prepare-only) [[ $mode == install ]] || exit 2; mode=${1#--}; shift ;;
+        --restore) [[ $mode == install ]] || exit 2; mode=restore; backup=$(realpath -e "${2:?missing backup directory}"); shift 2 ;;
+        --help|-h) usage; exit 0 ;;
+        *) usage >&2; exit 2 ;;
+    esac
+done
+for cmd in python3 futility sha256sum; do
+    command -v "$cmd" >/dev/null || { echo "Missing $cmd (Ubuntu: python3 vboot-kernel-utils coreutils)" >&2; exit 1; }
+done
+echo "Homestar / Lenovo Duet 5 Chromebook only — $tag"
+echo 'Experimental Full ROM. Requires stable PD power on C1 and a single SuzyQ on C0.'
+if [[ $mode != self-test && $mode != restore ]]; then
+    echo 'This replaces the factory boot path. ChromeOS recovery will be unavailable.'
+    echo 'Read the firmware terms at https://github.com/coreboot/qc_blobs/blob/6379308814bd00a8b6e36a4715bdb86ba019a3a7/LICENSE'
+    read -r -p "If you accept and have CCD Open, FlashAP and WP disabled, type HOMESTAR: " answer </dev/tty
+    [[ $answer == HOMESTAR ]] || exit 1
+fi
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+archive="$tmp/homestar-full.zip"
+if [[ $mode == restore ]]; then
+    cp -- "$backup/recovery/homestar-full.zip" "$archive"
+elif [[ -f "$here/homestar-full.zip" ]]; then
+    cp -- "$here/homestar-full.zip" "$archive"
+else
+    curl --proto '=https' --proto-redir '=https' --fail --show-error --location --retry 3 "$url" -o "$archive"
+fi
+echo "$sha  $archive" | sha256sum -c -
+python3 -I -m zipfile -e "$archive" "$tmp/kit"
+(cd "$tmp/kit" && sha256sum -c --quiet KIT-SHA256SUMS)
+if [[ $mode == self-test ]]; then
+    python3 -E -s -B "$tmp/kit/tools/test_ap.py"
+    exit 0
+fi
+ap=(python3 -E -s -B "$tmp/kit/tools/ap.py" "${ssh[@]}")
+if [[ $mode == restore ]]; then
+    read -r -p "Restore the original AP code from $backup? Type RESTORE: " answer </dev/tty
+    [[ $answer == RESTORE ]] || exit 1
+    "${ap[@]}" restore "$backup" --confirm RESTORE
+    exit 0
+fi
+backup="${HOME:?}/homestar-$(date +%Y%m%d-%H%M%S)-$$"
+echo "Private backup: $backup"
+"${ap[@]}" backup "$backup"
+"${ap[@]}" prepare "$backup"
+mkdir "$backup/recovery"
+cp "$archive" "$backup/recovery/"
+cp -- "$0" "$backup/recovery/install-homestar.sh"
+(cd "$backup" && sha256sum -c stock.sha256 && sha256sum homestar-full.rom)
+cmp -i 4063232 "$backup/ap1.rom" "$backup/homestar-full.rom"
+echo "Save a separate copy of $backup before flashing. Keep the entire directory private."
+printf 'Restore with: bash %q --restore %q' "$backup/recovery/install-homestar.sh" "$backup"
+if (( ${#ssh[@]} )); then printf ' %q' "${ssh[@]}"; fi
+printf '\n'
+if [[ $mode == prepare-only ]]; then exit 0; fi
+echo 'Keep PD power and SuzyQ connected. Stop if the USB host has reported overcurrent.'
+read -r -p 'Write Homestar AP code (0x000000-0x3dffff)? Type INSTALL: ' answer </dev/tty
+[[ $answer == INSTALL ]] || exit 1
+"${ap[@]}" install "$backup" --confirm INSTALL
